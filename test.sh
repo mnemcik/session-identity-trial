@@ -8,3 +8,4 @@ check() {
 }
 check "default name" "$(./greet.sh)" "Hello, world!"
 check "given name" "$(./greet.sh Ada)" "Hello, Ada!"
+check "fails on purpose" "a" "b"
