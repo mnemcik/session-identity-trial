@@ -74,6 +74,8 @@ class Test(unittest.TestCase):
         self.git("init", "-q")
         self.git("remote", "add", "origin", "https://github.com/o/n.git")
         self.git("config", "branch.a/b.c.remote", "origin")
+        self.git("config", "remote.origin.gh-resolved", "base")
+        self.git("config", "branch.x.pushRemote", "https://github.com/f/n.git")
         self.assertEqual(self.run_as("author", "git", "push")["GIT_COMMITTER_NAME"], "the-author[bot]")
 
     def test_a_clone_that_could_bring_a_sign_in_is_refused(self):
@@ -94,8 +96,38 @@ class Test(unittest.TestCase):
                 self.git("config", "remote.origin.url", url)
                 self.refused("not a plain https://github.com URL")
 
+    def test_a_branch_with_a_sign_in_is_refused(self):
+        self.git("init", "-q")
+        for key in ("branch.main.remote", "branch.main.pushRemote"):
+            with self.subTest(key):
+                self.git("config", key, "https://me:T@github.com/o/n.git")
+                self.refused("neither a remote's name")
+                self.git("config", "--unset", key)
+
+    def test_a_remote_in_an_old_style_file_is_refused(self):
+        self.git("init", "-q")
+        for old in ("remotes", "branches"):
+            with self.subTest(old):
+                path = os.path.join(".git", old)
+                os.makedirs(path, exist_ok=True)
+                with open(os.path.join(path, "origin"), "w") as file:
+                    file.write("URL: https://me:T@github.com/o/n.git")
+                self.refused(f".git/{old}")
+                os.remove(os.path.join(path, "origin"))
+
+    def test_a_sign_in_file_in_the_home_is_refused(self):
+        os.makedirs(os.path.join(self.folder, "home"))
+        with open(os.path.join(self.folder, "home", ".netrc"), "w"):
+            pass
+        self.refused("sign-in file")
+
+    def test_text_with_a_link_and_a_mention_is_accepted(self):
+        self.run_as("author", "gh", "issue", "comment", "--body", "see https://example.com, thanks @bob")
+
     def test_arguments_that_get_around_the_check_are_refused(self):
         self.refused("sign-in in it", command=("git", "push", "https://me:T@github.com/o/n.git"))
+        self.refused("no config settings", command=("git", "clone", "-c", "http.extraHeader=x", "https://github.com/o/n"))
+        self.refused("no config settings", command=("git", "clone", "--config=http.extraHeader=x", "https://github.com/o/n"))
         self.refused("without options before", command=("git", "-C", "..", "push"))
 
     def test_push_commits_as_the_author_app(self):
@@ -142,6 +174,8 @@ class Test(unittest.TestCase):
             with self.subTest(field):
                 self.config({"author": dict(APP, **{field: value})})
                 self.refused(f"no usable {field}")
+        self.config([APP])
+        self.refused("not an object")
         self.config({"push": APP})
         self.refused("no App for the role author", role="push")
 

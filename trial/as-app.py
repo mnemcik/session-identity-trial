@@ -10,10 +10,14 @@ config.json, the Apps' keys and the short-lived tokens:
               "repo": "OWNER/NAME"}, ...}
 
 The command gets a token for that one repository in GH_TOKEN, valid for at most
-an hour, and none of the user's own sign-ins: an empty home and gh config
-folder, no global or system git config, no SSH. In a git repository it refuses
+an hour, and none of the user's own sign-ins: a home without sign-ins and an
+empty gh config folder, no global or system git config, no SSH. In a git repository it refuses
 to start when the repository's own config could bring one back (anything beyond
-what a plain clone writes) or a remote isn't a plain https://github.com URL.
+what a clone by git or gh writes) or a remote isn't a plain https://github.com
+URL. That check sees only the current folder and the arguments: run git directly
+inside a fresh clone made through this helper, never through a wrapper such as
+`sh -c` or `env`, and don't trust a clone's hooks. Who really pushed is read from
+GitHub afterwards.
 The token is never printed and never an argument. Commits made this way have the App's bot user as author and committer;
 for `push` it is the author App's, because that App makes the commits.
 
@@ -41,11 +45,12 @@ DROP = (
     "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GH_HOST", "GH_REPO", "GH_DEBUG",
     "SSH_AUTH_SOCK", "SSH_ASKPASS", "NETRC", "TRIAL_DIR",
 )
-# What a plain clone writes to its config; any other key could change who git signs in as.
+# What a clone by git or gh writes to its config; any other key could change who git signs in as.
 PLAIN_KEY = re.compile(
     r"core\.(repositoryformatversion|filemode|bare|logallrefupdates|ignorecase|precomposeunicode)"
-    r"|remote\.[\w-]+\.(url|fetch)|branch\..+\.(remote|merge)"
+    r"|remote\.[\w-]+\.(url|fetch|gh-resolved)|branch\..+\.(remote|pushremote|merge)"
 )
+PLAIN_NAME = re.compile(r"\.|[\w-]+")  # a remote's name; "." is this repository
 PLAIN_URL = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+")
 
 
@@ -68,6 +73,8 @@ def private_folder():
         above = os.path.dirname(above)
     for name in ("tokens", "gh", "home"):
         os.makedirs(os.path.join(path, name), mode=0o700, exist_ok=True)
+    if any(os.path.lexists(os.path.join(path, "home", name)) for name in (".netrc", "_netrc")):
+        die("the empty home has a sign-in file")
     return path
 
 
@@ -77,6 +84,8 @@ def load_config(folder, role):
             config = json.load(file)
     except (OSError, ValueError):
         die("can't read config.json in TRIAL_DIR")
+    if not isinstance(config, dict):
+        die("config.json is not an object")
     for name in {role, "author"} if role == "push" else {role}:
         app = config.get(name)
         if not isinstance(app, dict):
@@ -89,13 +98,20 @@ def load_config(folder, role):
 
 def check_git(command, env):
     """Refuse when git, run here with env, could sign in as someone other than the App."""
-    if any(re.search(r"://[^/]*@", argument) for argument in command):
+    if any(re.search(r"://[^/\s]*@", argument) for argument in command):
         die("an argument is a URL with a sign-in in it")
     if os.path.basename(command[0]) == "git" and len(command) > 1 and command[1].startswith("-"):
         die("run git inside the clone, without options before its subcommand")
+    if "clone" in command[1:3] and any(re.match(r"-c|--config", argument) for argument in command):
+        die("no config settings on a clone")
     inside = subprocess.run(["git", "rev-parse", "--git-dir"], env=env, capture_output=True)
     if inside.returncode:
         return
+    common = subprocess.run(["git", "rev-parse", "--git-common-dir"], env=env, capture_output=True, text=True)
+    for old in ("remotes", "branches"):  # git still reads remotes from files here
+        folder = os.path.join(common.stdout.strip(), old)
+        if common.returncode or (os.path.isdir(folder) and os.listdir(folder)):
+            die(f"the clone has remotes in .git/{old}")
     listed = subprocess.run(["git", "config", "--list", "-z"], env=env, capture_output=True, text=True)
     if listed.returncode:
         die("can't read the clone's git config")
@@ -105,6 +121,9 @@ def check_git(command, env):
             die(f"the clone's git config sets {key}")
         if key.startswith("remote.") and key.endswith(".url") and not PLAIN_URL.fullmatch(value):
             die(f"{key} is not a plain https://github.com URL")
+        if key.startswith("branch.") and key.endswith("remote"):
+            if not PLAIN_NAME.fullmatch(value) and not PLAIN_URL.fullmatch(value):
+                die(f"{key} is neither a remote's name nor a plain https://github.com URL")
 
 
 def call(method, path, bearer, body=None):
@@ -130,6 +149,8 @@ def app_jwt(app_id, key):
     def part(value):
         return base64.urlsafe_b64encode(value).rstrip(b"=")
 
+    if not os.path.isfile(key):
+        die("the key file named in config.json doesn't exist")
     if stat.S_IMODE(os.stat(key).st_mode) & 0o077:
         die("the key file must be readable by its owner only")
     now = int(time.time())
