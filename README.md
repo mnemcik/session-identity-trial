@@ -6,3 +6,5 @@ comments are test data. It is archived when the trial ends.
 
 - `greet.sh`, `test.sh` — something small to change and test.
 - `trial/` — the trial's helper scripts. Not meant for reuse.
+
+The owner approves pull requests that the author App opens.
